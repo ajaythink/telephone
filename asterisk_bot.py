@@ -32,6 +32,14 @@ if not GEMINI_API_KEY or not SARVAM_API_KEY:
 AUDIOSOCKET_HOST = os.getenv("AUDIOSOCKET_HOST", "0.0.0.0")
 AUDIOSOCKET_PORT = int(os.getenv("AUDIOSOCKET_PORT", "9090"))
 
+# Asterisk AMI Settings (production/VPS par .env me override karein)
+AMI_HOST = os.getenv("AMI_HOST", "127.0.0.1")
+AMI_PORT = int(os.getenv("AMI_PORT", "5038"))
+AMI_USERNAME = os.getenv("AMI_USERNAME", "aibot")
+AMI_SECRET = os.getenv("AMI_SECRET", "AiBotAmiPass2026")
+TRANSFER_CONTEXT = os.getenv("TRANSFER_CONTEXT", "local-test")
+TRANSFER_EXTENSION = os.getenv("TRANSFER_EXTENSION", "1002")
+
 # 2. Knowledge Base load karein
 with open(os.path.join(BASE_DIR, "knowledge_base.json"), "r", encoding="utf-8") as f:
     knowledge_data = json.load(f)
@@ -59,9 +67,9 @@ MSG_AUDIO = 0x10
 MSG_ERROR = 0xFF
 
 ASTERISK_SAMPLE_RATE = 8000
-FRAME_DURATION = 0.020                                      # 20ms per packet
+FRAME_DURATION = 0.020                                          # 20ms per packet
 SAMPLES_PER_FRAME = int(ASTERISK_SAMPLE_RATE * FRAME_DURATION)  # 160 samples
-BYTES_PER_FRAME = SAMPLES_PER_FRAME * 2                     # 320 bytes
+BYTES_PER_FRAME = SAMPLES_PER_FRAME * 2                         # 320 bytes
 
 # 5. Telephony VAD Settings (20ms frames ke hisaab se)
 SILENCE_THRESHOLD = 500       # Background shor zyada ho to 700-1000 karein
@@ -70,10 +78,138 @@ MIN_SPEECH_DURATION = 0.4     # Chhote click/khansi ko ignore kare
 MAX_RECORD_DURATION = 10.0    # Max ek turn ki recording
 GREETING_TEXT = "नमस्ते! मैं आपकी क्या सहायता कर सकती हूँ?"
 
-PRE_BUFFER_FRAMES = 20                                      # 0.4s pre-buffer
-MAX_SILENT_FRAMES = int(SILENCE_DURATION / FRAME_DURATION)  # 50 frames
+PRE_BUFFER_FRAMES = 20                                         # 0.4s pre-buffer
+MAX_SILENT_FRAMES = int(SILENCE_DURATION / FRAME_DURATION)     # 50 frames
 MIN_SPEECH_FRAMES = int(MIN_SPEECH_DURATION / FRAME_DURATION)  # 20 frames
 MAX_TOTAL_FRAMES = int(MAX_RECORD_DURATION / FRAME_DURATION)   # 500 frames
+
+
+# ==========================================
+# ASTERISK AMI TRANSFER HELPERS
+# ==========================================
+def _ami_recv_until(sock: socket.socket, delimiter: bytes, buffer: bytearray) -> bytes:
+    while True:
+        idx = buffer.find(delimiter)
+        if idx != -1:
+            end = idx + len(delimiter)
+            data = bytes(buffer[:idx])
+            del buffer[:end]
+            return data
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise ConnectionError("AMI connection unexpectedly closed.")
+        buffer.extend(chunk)
+
+
+def _ami_parse_block(raw: bytes) -> dict:
+    msg = {}
+    for line in raw.decode("utf-8", errors="ignore").split("\r\n"):
+        if ":" in line:
+            key, value = line.split(":", 1)
+            msg[key.strip()] = value.strip()
+    return msg
+
+
+def _ami_send_action(sock: socket.socket, fields: dict):
+    payload = "".join(f"{k}: {v}\r\n" for k, v in fields.items()) + "\r\n"
+    sock.sendall(payload.encode("utf-8"))
+
+
+def transfer_call_via_ami(call_uuid: str, target_exten: str = TRANSFER_EXTENSION) -> bool:
+    if not call_uuid:
+        print("❌ AMI Transfer Error: Call UUID empty hai.")
+        return False
+
+    sock = None
+    try:
+        sock = socket.create_connection((AMI_HOST, AMI_PORT), timeout=5.0)
+        sock.settimeout(5.0)
+        buf = bytearray()
+        deadline = time.monotonic() + 10.0
+
+        # 1. Banner read karein
+        _ami_recv_until(sock, b"\r\n", buf)
+
+        # 2. AMI Login
+        login_id = f"login-{uuid.uuid4().hex[:8]}"
+        _ami_send_action(sock, {
+            "Action": "Login",
+            "ActionID": login_id,
+            "Username": AMI_USERNAME,
+            "Secret": AMI_SECRET,
+        })
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError("AMI Login timeout.")
+            msg = _ami_parse_block(_ami_recv_until(sock, b"\r\n\r\n", buf))
+            if msg.get("ActionID") == login_id and "Response" in msg:
+                if msg.get("Response") != "Success":
+                    raise RuntimeError(f"AMI Login failed: {msg.get('Message', msg)}")
+                break
+
+        # 3. Active AudioSocket channel dhoondhein (UUID match se)
+        list_id = f"list-{uuid.uuid4().hex[:8]}"
+        _ami_send_action(sock, {"Action": "CoreShowChannels", "ActionID": list_id})
+        target_channel = None
+        needle = call_uuid.strip().lower()
+
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError("AMI CoreShowChannels timeout.")
+            msg = _ami_parse_block(_ami_recv_until(sock, b"\r\n\r\n", buf))
+            if msg.get("ActionID") != list_id:
+                continue
+            if msg.get("Response") == "Error":
+                raise RuntimeError(f"CoreShowChannels error: {msg.get('Message', msg)}")
+            event = msg.get("Event", "")
+            if event == "CoreShowChannel":
+                app_name = msg.get("Application", "").lower()
+                app_data = msg.get("ApplicationData", "").lower()
+                if app_name == "audiosocket" and needle in app_data:
+                    target_channel = msg.get("Channel")
+            elif event == "CoreShowChannelsComplete":
+                break
+
+        if not target_channel:
+            print(f"❌ AMI Transfer Error: UUID {call_uuid} wala active channel nahi mila.")
+            return False
+
+        # 4. Call ko human extension (1002) par Redirect karein
+        redirect_id = f"redir-{uuid.uuid4().hex[:8]}"
+        print(f"🔀 AMI Redirect: {target_channel} -> {TRANSFER_CONTEXT},{target_exten},1")
+        _ami_send_action(sock, {
+            "Action": "Redirect",
+            "ActionID": redirect_id,
+            "Channel": target_channel,
+            "Context": TRANSFER_CONTEXT,
+            "Exten": target_exten,
+            "Priority": "1",
+        })
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError("AMI Redirect timeout.")
+            msg = _ami_parse_block(_ami_recv_until(sock, b"\r\n\r\n", buf))
+            if msg.get("ActionID") == redirect_id and "Response" in msg:
+                if msg.get("Response") != "Success":
+                    raise RuntimeError(f"AMI Redirect failed: {msg.get('Message', msg)}")
+                break
+
+        print(f"✅ Call successfully redirected to extension {target_exten}!")
+        return True
+
+    except Exception as e:
+        print(f"❌ AMI Transfer Exception: {e}")
+        return False
+    finally:
+        if sock is not None:
+            try:
+                _ami_send_action(sock, {"Action": "Logoff"})
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 # ==========================================
@@ -123,7 +259,6 @@ def speech_to_text(wav_buffer: io.BytesIO) -> str:
 def convert_wav_to_pcm8k(audio_bytes: bytes) -> bytes:
     sr, audio_data = wavfile.read(io.BytesIO(audio_bytes))
 
-    # Float32 range [-32768, 32767] me normalize karein
     if audio_data.dtype == np.uint8:
         samples = (audio_data.astype(np.float32) - 128.0) * 256.0
     elif np.issubdtype(audio_data.dtype, np.floating):
@@ -197,7 +332,6 @@ def stream_pcm_to_asterisk(
             sleep_time = next_tick - time.monotonic()
             if sleep_time > 0:
                 time.sleep(sleep_time)
-        # Asterisk buffer drain hone ke liye chhota wait
         if not hangup_event.is_set():
             time.sleep(0.25)
     except OSError as e:
@@ -208,7 +342,6 @@ def stream_pcm_to_asterisk(
 
 
 def record_utterance_from_queue(audio_queue: queue.Queue, hangup_event: threading.Event):
-    # Pichli boli hui awaaz ke residual frames clear karein
     while True:
         try:
             audio_queue.get_nowait()
@@ -287,9 +420,9 @@ def handle_call(conn: socket.socket, addr):
     hangup_event = threading.Event()
     speaking_event = threading.Event()
     audio_queue = queue.Queue()
+    call_state = {"uuid": ""}
     transfer_state = {"requested": False, "reason": ""}
 
-    # Per-call tool aur fresh Gemini chat session
     def transfer_to_human(reason: str) -> str:
         """Jab caller ka sawal knowledge base me na ho ya wo insaan se baat karna chahe, tab is function ko call karein."""
         transfer_state["requested"] = True
@@ -320,11 +453,12 @@ def handle_call(conn: socket.socket, addr):
                 break
 
             if msg_type == MSG_HANGUP:
-                print("📴 Caller ne call kaat di (HANGUP).")
+                print("📴 AudioSocket stream band hua (HANGUP / Redirect).")
                 hangup_event.set()
                 break
             elif msg_type == MSG_UUID and len(payload) == 16:
-                print(f"🔑 Call UUID: {uuid.UUID(bytes=payload)}")
+                call_state["uuid"] = str(uuid.UUID(bytes=payload))
+                print(f"🔑 Call UUID: {call_state['uuid']}")
             elif msg_type == MSG_DTMF:
                 print(f"🔢 DTMF digit: {payload.decode('ascii', errors='ignore')}")
             elif msg_type == MSG_ERROR:
@@ -369,7 +503,6 @@ def handle_call(conn: socket.socket, addr):
                 except Exception as api_err:
                     print(f"⚠️ Gemini API Error (attempt {attempt + 1}): {api_err}")
                     if transfer_state["requested"]:
-                        # Tool pehle hi run ho chuka hai; retry se duplicate call nahi lagayenge
                         ai_reply = "जी, मैं आपकी कॉल अभी हमारे सर को ट्रांसफर कर रही हूँ।"
                         break
                     if attempt == 0:
@@ -388,12 +521,23 @@ def handle_call(conn: socket.socket, addr):
             stream_pcm_to_asterisk(conn, send_lock, reply_pcm, hangup_event, speaking_event)
 
             if transfer_state["requested"]:
-                print(f"🔀 Transfer flag set ({transfer_state['reason']}). Agle step me ise 1002 (Zoiper) AMI transfer se jodenge.")
-                try:
-                    send_packet(conn, send_lock, MSG_HANGUP)
-                except OSError:
-                    pass
-                break
+                if hangup_event.is_set():
+                    break
+                print(f"🔀 Transfer execute kar raha hoon ({transfer_state['reason']}) -> Ext {TRANSFER_EXTENSION}...")
+                transferred = transfer_call_via_ami(call_state["uuid"], TRANSFER_EXTENSION)
+                if transferred:
+                    time.sleep(0.2)
+                    break
+                else:
+                    fallback_text = "क्षमा करें, अभी कॉल ट्रांसफर नहीं हो पाई। कृपया थोड़ी देर बाद दोबारा कॉल करें।"
+                    print(f"AI Agent (Fallback): {fallback_text}")
+                    fallback_pcm = text_to_speech_pcm(fallback_text)
+                    stream_pcm_to_asterisk(conn, send_lock, fallback_pcm, hangup_event, speaking_event)
+                    try:
+                        send_packet(conn, send_lock, MSG_HANGUP)
+                    except OSError:
+                        pass
+                    break
 
     except Exception as e:
         print(f"Call Handler Error: {e}")
@@ -415,6 +559,7 @@ def main():
 
     print("======================================================")
     print(f"Asterisk AudioSocket AI Bot listening on {AUDIOSOCKET_HOST}:{AUDIOSOCKET_PORT}")
+    print(f"AMI Transfer target: {AMI_HOST}:{AMI_PORT} -> {TRANSFER_CONTEXT},{TRANSFER_EXTENSION},1")
     print("MicroSIP se 500 dial karke test karein. Stop: Ctrl + C")
     print("======================================================")
 
